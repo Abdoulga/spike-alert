@@ -1,0 +1,94 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<link rel="manifest" href="manifest.json">
+<title>Spike alert</title>
+<style>
+:root{color-scheme:light dark;--bg:#eef2f4;--card:#fff;--ink:#14232b;--mute:#566a74;--down:#c32f4b;--up:#08775f}
+@media(prefers-color-scheme:dark){:root{--bg:#101b22;--card:#1a2a33;--ink:#e6eef1;--mute:#9db1ba;--down:#ff6b84;--up:#45d1ae}}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.4 "Segoe UI",system-ui,sans-serif}
+main{max-width:640px;margin:auto;padding:16px}
+h1{font-size:1.4rem;margin:0 0 12px}
+.row{display:flex;gap:8px;flex-wrap:wrap;align-items:end}
+label{font-size:.85rem;color:var(--mute);display:grid;gap:4px}
+select,input,button{font:inherit;padding:8px;border:1px solid var(--mute);border-radius:6px;background:var(--card);color:var(--ink)}
+input{width:6em}button{font-weight:600;cursor:pointer}
+section{background:var(--card);border-radius:10px;padding:16px;margin-top:12px}
+#since{font-size:3.5rem;font-weight:700;font-variant-numeric:tabular-nums;line-height:1.1}
+canvas{width:100%;height:160px;display:block}
+ul{list-style:none;padding:0;margin:0;font-variant-numeric:tabular-nums}li{padding:4px 0}
+.down{color:var(--down)}.up{color:var(--up)}
+.flash{outline:5px solid var(--down)}
+p{color:var(--mute);margin:6px 0}
+</style></head><body><main>
+<h1>Boom and Crash spike alert</h1>
+<div class="row">
+<label>Index<select id="sym"><option value="CRASH900">Crash 900 Index</option></select></label>
+<label>Sensitivity (× normal tick)<input id="k" type="number" value="8" min="3" step="1"></label>
+<button id="go">Start alerts</button><button id="test">Test sound</button>
+</div>
+<p id="status">Press Start alerts to connect.</p>
+<section id="box"><p>Ticks since last spike</p><div id="since">–</div><p id="stats"></p></section>
+<section><canvas id="c" width="600" height="160"></canvas></section>
+<section><p>Recent spikes</p><ul id="log"></ul></section>
+<p>An alert fires after the spike tick has printed. It does not predict the next one, and a long wait does not make a spike due.</p>
+</main>
+<script>
+const $=id=>document.getElementById(id);
+let ws,audio,ping,prices=[],since=null,gaps=[];
+function beep(){
+ audio=audio||new (window.AudioContext||window.webkitAudioContext)();audio.resume();
+ [0,.25,.5].forEach(t=>{const o=audio.createOscillator(),g=audio.createGain();o.frequency.value=988;o.connect(g);g.connect(audio.destination);g.gain.value=.3;o.start(audio.currentTime+t);o.stop(audio.currentTime+t+.15)});
+ navigator.vibrate&&navigator.vibrate([200,100,200]);
+}
+function median(a){const s=[...a].sort((x,y)=>x-y);return s[s.length>>1]||0}
+function step(price,time,live){
+ const prev=prices[prices.length-1];
+ prices.push(price);if(prices.length>301)prices.shift();
+ if(prev===undefined)return;
+ const d=price-prev,crash=$('sym').value.startsWith('CRASH');
+ const moves=prices.slice(-101,-1).map((p,i,a)=>i?Math.abs(p-a[i-1]):null).filter(x=>x!==null);
+ const base=median(moves);
+ if(since!==null)since++;
+ if(moves.length>20&&(crash?d<0:d>0)&&Math.abs(d)>base*(+$('k').value||8)){
+  if(since!==null)gaps.push(since);since=0;
+  const li=document.createElement('li');li.className=crash?'down':'up';
+  li.textContent=new Date(time*1000).toLocaleTimeString()+'  '+(crash?'Drop ':'Jump ')+Math.abs(d).toFixed(3)+' at '+price;
+  $('log').prepend(li);while($('log').children.length>15)$('log').lastChild.remove();
+  if(live){beep();$('box').classList.add('flash');setTimeout(()=>$('box').classList.remove('flash'),4000);
+   if(window.Notification&&Notification.permission==='granted')try{new Notification('Spike on '+$('sym').value,{body:li.textContent})}catch(e){}}
+ }
+}
+function draw(){
+ const c=$('c'),x=c.getContext('2d'),lo=Math.min(...prices),hi=Math.max(...prices);
+ x.clearRect(0,0,600,160);x.strokeStyle=getComputedStyle(document.body).color;x.lineWidth=1.5;x.beginPath();
+ prices.forEach((p,i)=>x.lineTo(i*600/Math.max(prices.length-1,1),150-(p-lo)/(hi-lo||1)*140));x.stroke();
+}
+function show(){
+ $('since').textContent=since===null?'–':since;
+ $('stats').textContent=gaps.length?'Average gap in this session and recent history: '+Math.round(gaps.reduce((a,b)=>a+b)/gaps.length)+' ticks ('+gaps.length+' gaps)':'';
+ draw();
+}
+function connect(){
+ if(ws){ws.onclose=null;ws.close()}clearInterval(ping);
+ prices=[];since=null;gaps=[];$('log').textContent='';show();
+ $('status').textContent='Connecting…';
+ const s=ws=new WebSocket('wss://api.derivws.com/trading/v1/options/ws/public');
+ const send=o=>s.send(JSON.stringify(o));
+ s.onopen=()=>{send({active_symbols:'brief'});
+  send({ticks_history:$('sym').value,end:'latest',count:5000,style:'ticks'});
+  ping=setInterval(()=>send({ping:1}),30000)};
+ s.onmessage=e=>{const m=JSON.parse(e.data);
+  if(m.error){$('status').textContent='Deriv error: '+m.error.message;return}
+  if(m.msg_type==='active_symbols'){
+   const cur=$('sym').value,list=m.active_symbols.map(a=>({id:a.underlying_symbol||a.symbol,name:a.underlying_symbol_name||a.display_name})).filter(a=>/^(Boom|Crash)/i.test(a.name));
+   if(list.length){$('sym').replaceChildren(...list.map(a=>new Option(a.name,a.id)));$('sym').value=cur}
+  }
+  if(m.msg_type==='history'){m.history.prices.forEach((p,i)=>step(+p,m.history.times[i],false));show();send({ticks:$('sym').value,subscribe:1})}
+  if(m.msg_type==='tick'){step(+m.tick.quote,m.tick.epoch,true);show();$('status').textContent='Live. Last price '+m.tick.quote}
+ };
+ s.onclose=()=>{clearInterval(ping);$('status').textContent='Connection lost. Reconnecting…';setTimeout(()=>{if(ws===s)connect()},3000)};
+}
+$('go').onclick=()=>{if(window.Notification)Notification.requestPermission();beep();if(navigator.wakeLock){const lock=()=>navigator.wakeLock.request('screen').catch(()=>{});lock();document.onvisibilitychange=()=>{if(!document.hidden)lock()}}connect()};
+$('test').onclick=beep;
+$('sym').onchange=$('k').onchange=()=>{if(ws)connect()};
+</script></body></html>
